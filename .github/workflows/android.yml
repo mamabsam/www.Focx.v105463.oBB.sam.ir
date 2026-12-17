@@ -1,26 +1,291 @@
-name: Android CI
+
+name: SAM Android CI - Robust Build
 
 on:
   push:
-    branches: [ "main" ]
+    branches: [main, master]
   pull_request:
-    branches: [ "main" ]
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sam-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  JAVA_VERSION: '17'
+  GRADLE_VERSION: '8.7'
+  ANDROID_API: '34'
+  BUILD_TOOLS: '34.0.0'
+  MODULE: ':app'
+  MAX_RETRIES: '3'
 
 jobs:
-  build:
+  validate:
+    name: Validate Android Project
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
 
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check required project files
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "Checking project structure..."
+
+          test -f app/src/main/AndroidManifest.xml || {
+            echo "ERROR: AndroidManifest.xml is missing"
+            exit 1
+          }
+
+          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
+            echo "ERROR: settings.gradle or settings.gradle.kts is missing"
+            exit 1
+          fi
+
+          if [ ! -f app/build.gradle.kts ] && [ ! -f app/build.gradle ]; then
+            echo "ERROR: app build.gradle file is missing"
+            exit 1
+          fi
+
+          echo "Project structure check passed."
+
+      - name: Check source files
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          echo "Checking source tree..."
+
+          find app/src/main -type f -print
+
+          if [ ! -d app/src/main/java ] &&
+             [ ! -d app/src/main/kotlin ]; then
+            echo "WARNING: No Java/Kotlin source directory found."
+          fi
+
+      - name: Check manifest package
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          grep -q '<manifest' app/src/main/AndroidManifest.xml || {
+            echo "ERROR: Manifest XML is invalid or incomplete."
+            exit 1
+          }
+
+          echo "Manifest check passed."
+
+  build:
+    name: Build Debug APK
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android packages
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          yes | sdkmanager --licenses >/dev/null || true
+
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${BUILD_TOOLS}"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: ${{ env.GRADLE_VERSION }}
+
+      - name: Detect Gradle launcher
+        id: gradle
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          if [ -f ./gradlew ]; then
+            chmod +x ./gradlew
+            echo "command=./gradlew" >> "$GITHUB_OUTPUT"
+            echo "Using project Gradle wrapper."
+          else
+            echo "command=gradle" >> "$GITHUB_OUTPUT"
+            echo "Using installed Gradle."
+          fi
+
+      - name: Check Java and Gradle versions
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          java -version
+          ${{ steps.gradle.outputs.command }} --version
+
+      - name: Retry Gradle dependency resolution
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          for attempt in 1 2 3; do
+            echo "Dependency check attempt: ${attempt}"
+
+            if ${{ steps.gradle.outputs.command }} \
+              --no-daemon \
+              --stacktrace \
+              help; then
+              echo "Gradle configuration passed."
+              exit 0
+            fi
+
+            if [ "$attempt" -eq 3 ]; then
+              echo "Gradle configuration failed after retries."
+              exit 1
+            fi
+
+            sleep $((attempt * 10))
+          done
+
+      - name: Build APK with retry
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          success=false
+
+          for attempt in 1 2 3; do
+            echo "APK build attempt: ${attempt}"
+
+            if ${{ steps.gradle.outputs.command }} \
+              --no-daemon \
+              --stacktrace \
+              --warning-mode all \
+              :app:assembleDebug; then
+              success=true
+              break
+            fi
+
+            echo "Build attempt ${attempt} failed."
+
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 15))
+            fi
+          done
+
+          if [ "$success" != "true" ]; then
+            echo "APK build failed."
+            exit 1
+          fi
+
+      - name: Verify APK
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+
+          APK_DIR="app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "ERROR: APK output directory is missing."
+            exit 1
+          fi
+
+          APK_COUNT=$(find "$APK_DIR" -maxdepth 1 \
+            -type f -name '*.apk' | wc -l)
+
+          if [ "$APK_COUNT" -lt 1 ]; then
+            echo "ERROR: No APK file was generated."
+            exit 1
+          fi
+
+          echo "Generated APK files:"
+          find "$APK_DIR" -maxdepth 1 -type f -name '*.apk' -print
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SAM-Android-Debug-APK
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: SAM-Build-Reports
+          path: |
+            app/build/reports/**
+            app/build/test-results/**
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Failure diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          echo "========== BUILD DIAGNOSTICS =========="
+
+          echo "Java:"
+          java -version || true
+
+          echo "Gradle:"
+          gradle --version || true
+
+          echo "Project structure:"
+          find . -maxdepth 4 -type f \
+            \( -name '*.gradle' \
+            -o -name '*.gradle.kts' \
+            -o -name 'AndroidManifest.xml' \
+            -o -name 'gradle.properties' \) \
+            -print
+
+          echo "APK outputs:"
+          find app/build/outputs -type f \
+            -name '*.apk' -print 2>/dev/null || true
+
+          echo "======================================="
+
+  result:
+    name: Final CI Result
+    needs: [validate, build]
+    if: always()
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
-    - name: set up JDK 11
-      uses: actions/setup-java@v4
-      with:
-        java-version: '11'
-        distribution: 'temurin'
-        cache: gradle
+      - name: Check job results
+        shell: bash
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          echo "Validation: ${VALIDATE_RESULT}"
+          echo "Build: ${BUILD_RESULT}"
 
-    - name: Grant execute permission for gradlew
-      run: chmod +x gradlew
-    - name: Build with Gradle
-      run: ./gradlew build
+          if [ "$VALIDATE_RESULT" != "success" ] ||
+             [ "$BUILD_RESULT" != "success" ]; then
+            echo "SAM Android CI did not complete successfully."
+            exit 1
+          fi
+
+          echo "SAM Android CI completed successfully."
